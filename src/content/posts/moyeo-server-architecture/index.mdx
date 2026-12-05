@@ -1,0 +1,632 @@
+---
+title: EC2 한 대로 시작한 모여의 서버 아키텍처
+description: 혼자 만든 SNS 예약 서비스 모여가 EC2 한 대와 RDS 하나로 돌아가는 구조를 Cloudflare, HAProxy, oRPC, pg-boss, 포트와 어댑터 순서로 따라가며 왜 골랐는지, 문제는 없었는지, 커지면 무엇을 바꿀지 정리했습니다.
+date: 2026-11-23
+updatedDate: 2026-11-23
+tags: [모여, 아키텍처, Cloudflare, HAProxy, oRPC, pg-boss, PostgreSQL, 포트와 어댑터, NestJS, AWS]
+category: DEVELOPMENT
+image: './thumbnail.webp'
+---
+
+![EC2 한 대로 시작한 모여의 서버 아키텍처](./thumbnail.webp)
+
+[모여](https://moyeo.io)는 Instagram, Threads, YouTube, Bluesky에 올릴 글을 한곳에서 쓰고 예약하는 SNS 운영 도구입니다. 댓글에 자동으로 DM을 보내고 프로필 링크에 걸어 둘 소개 페이지도 만들 수 있습니다. 기획부터 서버, 웹, 인프라까지 혼자 만들고 있습니다.
+
+![모여의 새 게시물 작성 화면. 채널을 고르고 추천 게시 시간에 예약한다](./moyeo-composer.webp)
+
+사용자가 보는 건 이 화면 하나지만 예약 버튼을 누르면 뒤에서 여러 일이 이어집니다. 정한 시각에 SNS로 글을 보내고, 정말 올라갔는지 확인하고, 실패하면 알립니다. 이 모든 일을 결제한 요금제 한도 안에서만 합니다. 지금은 이 일을 EC2 한 대와 RDS 하나가 맡고 있고, 인프라 비용은 지금 사용량을 AWS 정가로 환산해 월 84달러 정도입니다.
+
+혼자 만들다 보니 기술을 하나 고를 때마다 스스로 면접관이 되어 같은 질문을 던졌습니다. 왜 이걸 골랐는지, 이걸로 문제는 없었는지, 사용자가 늘면 무엇을 바꿀지입니다. 이 글은 그 답을 모은 기록입니다. 인증, 지표, 커넥션 풀처럼 따로 쓴 글이 있는 주제는 구조만 짚고 링크로 넘깁니다.
+
+---
+
+## 요청 하나가 지나는 길
+
+먼저 전체 구성입니다. 번호는 브라우저의 요청이 API에 닿기까지 지나는 순서입니다.
+
+![모여 서버 전체 구성. 번호는 요청이 지나는 순서다](./architecture-overview.webp)
+
+브라우저가 `moyeo.io`를 열면 Cloudflare Workers에서 도는 TanStack Start가 화면을 서버에서 그립니다(①). 이 글에서는 이 웹 서버를 그림처럼 Web Worker라고 부르겠습니다. 화면에 필요한 데이터와 브라우저의 API 요청은 같은 출처의 `/api/v1`으로 들어오고, Web Worker가 이 요청을 `api.moyeo.io`로 넘깁니다(②). 넘긴 요청은 Cloudflare의 CDN과 WAF를 거쳐(③) Cloudflare Tunnel을 타고 서울 리전의 EC2로 들어옵니다(④). EC2 안에서는 HAProxy가 요청을 받아 NestJS API에 건네고(⑤), API는 RDS의 PostgreSQL에 씁니다.
+
+옆길이 두 개 더 있습니다. 사진과 영상 원본은 서버를 거치지 않고 브라우저가 서명된 URL로 Cloudflare R2에 바로 올립니다. 오래 걸리는 일은 같은 EC2의 백그라운드 작업 프로세스가 맡고, 이 글에서는 이 프로세스를 소문자 worker로 씁니다. 예약 발행, 성과 수집, 업로드한 원본 검증, 메일 발송이 모두 여기서 돌아갑니다.
+
+사양은 2026년 11월 23일 AWS CLI로 확인한 값입니다. EC2는 `t4g.medium` 한 대이고 보안 그룹에 들어오는 규칙이 하나도 없습니다. DB는 `db.t4g.small`의 PostgreSQL 18.6 하나이고 Multi-AZ 없이 비공개로 둡니다.
+
+들어오는 규칙을 하나도 두지 않을 수 있었던 건 앞단을 Cloudflare에 맡겼기 때문입니다.
+
+---
+
+## 왜 Cloudflare를 앞에 두었나
+
+로그인하지 않은 방문자가 모여에서 처음 보는 화면은 대개 소개 페이지(`/@handle`)입니다. 사용자가 Instagram 프로필 링크에 걸어 두는 페이지라서 게시물 하나가 반응을 얻으면 그 페이지 하나에 방문이 몰릴 수 있습니다.
+
+이 읽기를 전부 API로 보내기에는 API가 작습니다. API 컨테이너는 vCPU 0.75개와 DB 연결 4개로 돌아갑니다. 그렇다고 로드 밸런서를 붙이면 사용자가 없어도 매달 나가는 고정비가 생깁니다.
+
+그래서 앞단을 Cloudflare에 맡겼습니다. 도메인은 Free 플랜이고 Workers만 월 5달러인 유료 플랜을 씁니다. Web Worker가 화면을 그리는 자리에서 캐시까지 함께 다룰 수 있고, 사진과 영상을 R2에 두면 밖으로 나가는 전송료가 없습니다. Tunnel은 EC2 안의 `cloudflared`가 Cloudflare 쪽으로 연결을 먼저 맺는 방식이라 서버로 들어오는 포트를 하나도 열지 않아도 됩니다. Tunnel은 이름 대신 UUID로만 지정하는데, 같은 Cloudflare 계정의 다른 프로젝트 Tunnel에 `api.moyeo.io`가 잘못 연결된 적이 있었기 때문입니다. **로드 밸런서 없이도 서버 앞에 캐시와 방화벽, 하나뿐인 입구를 둘 수 있었습니다.**
+
+### 무엇을 어디에 캐시하나
+
+공개 사이트, 소개 페이지, 사진은 캐시 방식이 서로 다릅니다.
+
+![엣지에서 캐시하는 것과 하지 않는 것](./edge-cache.webp)
+
+랜딩, 요금제, 사용 안내 같은 공개 사이트 HTML은 Web Worker의 캐시(Workers Cache)에 10분 둡니다. 그 뒤 하루까지는 낡은 사본을 먼저 보여 주면서 뒤에서 새로 그립니다. 실제 응답 헤더는 이렇습니다.
+
+```http
+cache-control: public, max-age=0, s-maxage=600, stale-while-revalidate=86400
+```
+
+반대로 소개 페이지 HTML은 캐시하지 않습니다. 처음에는 이것도 캐시하면 된다고 생각했습니다. 그런데 소개 페이지에는 방문자가 신청서를 보내는 폼을 넣을 수 있고, 그 폼의 중복 방지 키(`submissionKey`)가 그릴 때마다 새로 들어가고 방문 출처를 담는 쿠키도 사람마다 다릅니다. HTML을 공유 캐시에 두면 다른 손님의 신청이 중복으로 합쳐져 조용히 사라질 수 있었습니다.
+
+소개 페이지에서 비용이 드는 건 API 호출이었습니다. HTML은 Web Worker 안에서 그리지만 페이지 데이터는 매번 서울 EC2까지 다녀와야 합니다. 그래서 HTML은 매번 새로 그리고 페이지 내용을 담은 공개 JSON만 CDN에 둡니다. Web Worker가 `api.moyeo.io`를 부를 때 `fetch()`에 `cf: { cacheEverything: true }`를 주면 이 요청도 Cloudflare CDN을 거칩니다. 저장 시간은 API가 보낸 [`Cache-Control`](https://developer.mozilla.org/ko/docs/Web/HTTP/Headers/Cache-Control)을 따르고, 사용자가 페이지를 고치면 API가 응답에 붙여 둔 `Cache-Tag`로 그 페이지의 사본만 지웁니다.
+
+### 캐시에서 만난 문제
+
+처음부터 이렇게 짜지는 않았습니다. 첫 구현은 공개 JSON을 Workers의 Cache API에 저장했는데 원본 호출이 기대만큼 줄지 않았습니다. 한국에서 보낸 요청이 마드리드, 애틀랜타, 시드니, 오사카 같은 해외 데이터센터로 흩어지고 있었습니다. Cache API는 데이터센터 한 곳에만 저장되니 곳마다 서울 EC2를 다시 불렀습니다. Free 플랜 도메인이 한국 데이터센터를 쓰지 못하는 사정은 [보안 글](/post/did-i-secure-my-service)에 적었습니다.
+
+그래서 Smart Tiered Cache를 켠 CDN으로 옮겼습니다. 여러 데이터센터의 캐시 미스를 상위 한 곳으로 모아 주기 때문에 데이터센터가 몇 곳이든 공개 JSON은 페이지마다 30분에 많아야 한 번 원본 서버를 부릅니다. 비용 추정으로는 하루 30번 방문하는 페이지가 1만 개여도 EC2가 내보내는 데이터가 한 달 무료 구간인 100GB 안에 머뭅니다.
+
+캐시를 비우는 방법에서도 막혔습니다. Workers에서 응답에 캐시 태그를 붙이는 `cf.cacheTags`는 Enterprise 전용이었습니다. 그래서 태그는 원본인 API가 응답 헤더로 붙입니다. 브라우저 쪽 문제도 있었습니다. 도메인 설정의 브라우저 캐시 TTL 기본값 4시간이 사진 응답의 `max-age=600`을 덮어써서, 사용자가 숨긴 사진이 이미 본 사람의 브라우저에 최대 4시간 남았습니다. 이 값은 "기존 헤더 유지"로 바꿨습니다. Cloudflare 기능은 켜기 전에 요금제 제약과 기본값이 원본 서버의 헤더를 어떻게 바꾸는지부터 확인해야 했습니다.
+
+### 봇은 막지 않고 통계에서 뺀다
+
+WAF는 어떻게 설정했을까요? Free 플랜에서 쓸 수 있는 요청 한도 규칙은 하나뿐이고 그 하나를 소개 페이지에 걸었습니다. 대시보드에서 바꾼 Cloudflare 설정은 저장소에 JSON으로 기록해 두고 있어서 아래 규칙은 그 기록에서 가져왔습니다.
+
+```json title="소개 페이지 요청 한도 규칙" {2,4-5}
+{
+  "expression": "(http.host eq \"moyeo.io\" and starts_with(http.request.uri.path, \"/@\"))",
+  "characteristics": ["ip.src"],
+  "period": 10,
+  "requestsPerPeriod": 100,
+  "action": "block"
+}
+```
+
+<p class="code-caption">rate-limiting-rules.production.json 일부, zone 정보와 차단 시간은 뺐다</p>
+
+IP와 데이터센터마다 10초에 100번을 넘으면 10초 동안 막습니다. 이 규칙을 건 이유는 비용입니다. Workers는 요청 수와 CPU 시간으로 과금되고 지출 상한이 없는데 WAF에서 막은 요청은 Web Worker까지 가지 않아 요금에 잡히지 않습니다.
+
+Cloudflare의 봇 차단 기능(Bot Fight Mode)은 켜지 않았습니다. 모여 사용자는 소개 페이지 링크를 카카오톡, Slack, Instagram에 붙여 넣는데 그때 링크 미리보기 카드를 만드는 크롤러가 페이지를 읽어 갑니다. 이 요청까지 막으면 미리보기가 깨집니다. Meta와 Google 앱 심사를 준비하며 만든 점검표에도 크롤러가 정상 응답을 받는지가 들어 있습니다. 글을 쓰며 [`User-Agent`](https://developer.mozilla.org/ko/docs/Web/HTTP/Headers/User-Agent)를 `facebookexternalhit`과 `kakaotalk-scrap`으로 바꿔 요청해 보니 일반 브라우저와 같은 응답을 받았습니다.
+
+대신 이런 요청은 통계에서 뺍니다. 소개 페이지는 주인에게 방문 수와 유입 경로를 보여 주는데, 봇과 미리 읽기, 페이지 주인의 방문까지 세면 이 숫자가 부풀고 거기서 계산하는 전환율까지 함께 틀어집니다.
+
+```ts title="사람이 연 페이지만 세기" {11-14,20}
+/** 브라우저는 늘 User-Agent를 보낸다. `isbot`은 빈 값을 사람으로 보므로 따로 거른다. */
+function hasUserAgent(userAgent: string | null): userAgent is string {
+  return userAgent != null && userAgent.trim().length > 0;
+}
+
+export function isHumanPageRequest(request: Request): boolean {
+  const { headers } = request;
+  const userAgent = headers.get("user-agent");
+
+  return (
+    request.method !== "HEAD" &&
+    hasUserAgent(userAgent) &&
+    !isbot(userAgent) &&
+    !isPrefetchRequest(headers)
+  );
+}
+
+/** 로그인한 모여 사용자(대개 소유자)의 방문은 소개 페이지 성과에 세지 않는다. */
+export function isBioPageVisitCountable(request: Request): boolean {
+  return isHumanPageRequest(request) && !hasMoyeoSessionCookie(request.headers.get("cookie"));
+}
+```
+
+<p class="code-caption">bio-page-visit.ts 일부</p>
+
+봇 판별 패키지인 `isbot`이 카카오톡, Slack, Facebook의 미리보기 봇을 걸러 내고 모여 서버가 바깥 페이지를 가져올 때 쓰는 `MoyeoBot`도 여기에 걸립니다. 브라우저가 미리 받아 두는 요청(prefetch)과 `HEAD` 요청도 뺍니다. `User-Agent`가 빈 요청은 `isbot`이 사람으로 보기 때문에 따로 뺍니다. 마지막 함수가 페이지 주인을 거르는 부분입니다. 모여에 로그인한 세션 쿠키가 있으면 대개 자기 페이지를 확인하는 주인이라 세지 않습니다.
+
+이렇게 걸러도 틀릴 수는 있습니다. 이 숫자는 주인이 참고하는 통계이고 청구에는 쓰지 않습니다. 그래서 애매한 요청은 세지 않는 쪽으로 정했습니다.
+
+방문 기록을 위조하는 길도 막았습니다. 방문 기록은 Web Worker가 서명해서 API로 넘기고, 브라우저가 쓰는 `/api/v1` 중계 경로로는 이 수집 경로를 부르지 못하게 했습니다. 누가 방문 기록을 직접 만들어 보내도 서명이 없으면 API가 받지 않습니다.
+
+Cloudflare를 지난 요청은 Tunnel을 타고 EC2에 들어옵니다. 그런데 EC2 안에서 이 요청을 받는 API는 배포할 때마다 잠깐 사라졌습니다.
+
+---
+
+## 배포 중에도 요청을 잃지 않게, HAProxy
+
+처음 운영 배포는 단순했습니다. Docker Compose로 띄운 API와 worker를 모두 내리고 새 이미지로 다시 올렸습니다. 그 몇 초 사이에 들어온 요청은 받을 곳이 없었고, 11월 초 두 번의 배포 시간대에 Sentry로 [`Bad Gateway`](https://developer.mozilla.org/ko/docs/Web/HTTP/Status/502)와 `Failed to fetch`가 들어왔습니다.
+
+서버를 두 대로 늘리고 ALB를 붙이면 풀리는 문제입니다. 하지만 그만큼 고정비가 늘어납니다. 같은 EC2 한 대와 같은 비용 안에서 풀어야 했습니다.
+
+그래서 EC2 안에 HAProxy를 두고 API를 한 대씩 겹쳐서 바꿉니다. 새 API를 하나 더 띄우고 HAProxy가 새 API로 요청을 보내기 시작한 걸 확인한 다음에 옛 API를 내립니다.
+
+![API를 한 대씩 겹쳐 바꾸는 순서](./rolling-rollout.webp)
+
+순서는 DB 마이그레이션, worker 교체, 새 API 추가, 옛 API 정지입니다. worker를 먼저 바꾸는 이유는 새 API가 넣은 작업을 옛 worker가 꺼내 읽지 않게 하기 위해서입니다. HAProxy가 API를 넣고 빼는 기준은 설정 몇 줄에 있습니다.
+
+```text title="HAProxy가 API를 넣고 빼는 기준" {6-7}
+backend replicas
+  option httpchk
+  http-check send meth GET uri /api/v1/health ver HTTP/1.1 hdr Host proxy-check
+  http-check expect status 200
+  # DNS로 찾은 replica는 check를 통과하기 전까지 트래픽을 받지 않는다.
+  default-server check inter 1s fall 2 rise 2 init-addr none init-state fully-down resolvers docker resolve-prefer ipv4
+  server-template api 4 server:3000
+```
+
+<p class="code-caption">haproxy.cfg 일부</p>
+
+HAProxy는 Docker DNS로 `server`라는 이름의 API 컨테이너를 찾고 1초마다 `/api/v1/health`를 묻습니다. 새로 찾은 API는 `init-state fully-down`으로 시작해서 이 확인을 두 번 통과하기 전까지 요청을 받지 않습니다. 떠나는 API는 종료 신호를 받으면 health 응답부터 [`503`](https://developer.mozilla.org/ko/docs/Web/HTTP/Status/503)으로 바꾸고 4초 동안 요청을 계속 받은 뒤에 닫습니다. HAProxy가 API를 빼는 데는 길어야 1초 간격 두 번에 확인 제한 2초를 더한 4초가 걸리니, 4초를 기다리면 빠진 뒤에 닫힙니다.
+
+health 응답은 DB 상태를 보지 않습니다. DB가 잠깐 끊겼다고 하나뿐인 API가 빠지면 사용자는 앱의 안내 대신 프록시 오류를 받게 되니, 여기서는 프로세스가 살아 있는지만 봅니다.
+
+### 왜 Nginx가 아니었나
+
+제가 운영하는 다른 서비스인 [아이두](/post/aido-server-architecture)에서는 같은 일을 Nginx로 했습니다. 설정 파일의 upstream 한 줄을 바꾸고 설정을 다시 읽게 한 뒤 옛 Nginx 프로세스가 빠질 때까지 70초를 기다렸습니다. 모여에서도 같은 방식을 먼저 떠올렸는데 프록시 셋을 비교해 보니 재시도 방식은 같았고 차이는 health check에서 났습니다.
+
+| | Caddy | Nginx 오픈소스 | HAProxy |
+| --- | --- | --- | --- |
+| DNS로 찾은 서버의 능동 health check | 없음 | 없음(유료판에 있음) | 있음 |
+| 확인 전에는 요청을 보내지 않기 | 못 함 | 못 함 | `init-state fully-down` + `rise` |
+| 닫히기 전에 빼기 | 연결 실패를 본 뒤에 앎 | 연결 실패를 본 뒤에 앎 | health `503`으로 미리 뺌 |
+| 재시도 | 연결 실패만 | 연결 실패만 | 연결 실패만 |
+
+Caddy와 Nginx 오픈소스판은 DNS로 찾은 upstream을 스스로 확인하지 않습니다. 그래서 아직 준비되지 않은 새 API에도 요청을 보내고, 닫히는 API에는 요청을 보내 보고 실패한 뒤에야 압니다. **HAProxy만 사용자 요청이 실패하기 전에 API를 넣고 뺄 수 있었습니다.** 설정 파일도 정적인 파일 하나라 배포 스크립트가 설정을 다시 쓰거나 reload하다 실패할 일이 없습니다.
+
+`cloudflared`를 API 컨테이너에 바로 붙이면 HAProxy가 필요 없지 않을까요? 이것도 검토했지만 `cloudflared`는 원본 서버 상태를 능동적으로 확인하지 않아서 닫히는 API로 보낸 요청이 `502`가 됩니다. 그래서 Tunnel은 HAProxy 하나만 바라봅니다.
+
+### 그래도 실패하면
+
+연결 단계에서 실패하면 HAProxy가 다른 API로 최대 세 번 다시 보냅니다(`retries 3`, `option redispatch`). 요청이 API에 전달된 뒤의 실패는 다시 보내지 않으니 결제 같은 POST가 두 번 처리되지는 않습니다.
+
+시간 제한은 바깥에서 안쪽으로 갈수록 같거나 짧게 맞췄습니다. Cloudflare는 원본 서버 응답을 100초까지만 기다리고 넘으면 [`524`](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/)를 돌려줍니다. HAProxy도 100초, API 핸들러는 90초, AI 글쓰기 도우미 호출은 60초에서 끊습니다. 안쪽이 먼저 끝나야 사용자가 Cloudflare 오류 화면 대신 앱이 만든 오류 응답을 받습니다. API는 이 순서를 어기는 설정으로는 켜지지 않게 부팅할 때 검사합니다.
+
+HAProxy 오류 페이지는 따로 만들지 않았습니다. 대신 웹 클라이언트가 약속한 JSON이 아닌 응답, 예를 들어 Cloudflare나 HAProxy가 만든 HTML을 받으면 "모여에 연결하지 못했어요. 잠시 후 다시 시도해 주세요."를 보여 줍니다. 조회 요청은 `5xx`를 받으면 두 번까지 다시 시도합니다.
+
+EC2 자체가 멈추면 그동안은 서비스도 멈춥니다. EC2의 자동 복구 설정은 AWS 기본값이라 하드웨어 문제 같은 일부 장애에서는 AWS가 인스턴스를 다시 띄워 줄 수 있지만, 서버를 여러 대 두는 Auto Scaling Group은 없습니다. EC2 상태 경보가 메일로 오면 직접 대응합니다.
+
+HAProxy를 지난 요청은 NestJS API에 닿습니다. 그런데 이 요청과 응답의 모양은 어디서 정할까요?
+
+---
+
+## API 계약은 왜 oRPC였나
+
+혼자 서버와 웹을 같이 고치다 보면 둘 사이의 모양이 어긋나는 실수를 자주 합니다. 서버에서 필드 이름을 바꾸고 웹을 고치지 않으면 화면이 깨진 걸 실행해 봐야 압니다. 이런 실수를 TypeScript가 컴파일할 때 잡아 주길 바랐습니다.
+
+조건이 하나 더 있었습니다. 모여는 유료 기능으로 외부 API를 열 계획이 있습니다. 사용자가 모여 화면에서만 예약하는 게 아니라 자기 시스템에서 모여를 불러 예약을 걸 수 있게 하려는 것입니다. 그렇다면 웹이 쓰는 API와 외부에 여는 API를 따로 만들고 싶지 않았습니다. 알림과 게시 상태는 [SSE](https://developer.mozilla.org/ko/docs/Web/API/Server-sent_events)(서버가 연결을 열어 둔 채 이벤트를 보내는 방식)로 실시간 전달하는데, 이것도 같은 체계에서 타입을 맞추고 싶었습니다.
+
+후보는 셋이었습니다.[^orpc-compare]
+
+| | 서버·웹 타입 공유 | 외부에 여는 REST 경로 | SSE 이벤트 |
+| --- | --- | --- | --- |
+| REST + Swagger·Orval | 명세에서 코드 생성 | 그대로 REST | 직접 타입을 맞춤 |
+| tRPC | 라우터에서 바로 추론 | `@trpc/openapi`(alpha), tRPC 프로토콜 형태 | 타입 연결 지원, 명세에서는 빠짐 |
+| oRPC | 공유 계약에서 추론 | 계약의 `method`·`path`로 열림 | 계약의 스키마로 검증 |
+
+REST에 Swagger로 명세를 만들고 Orval로 웹 코드를 생성하는 방법이 가장 익숙합니다. 서버 언어와 상관없이 쓸 수 있다는 장점도 큽니다. 다만 서버를 고칠 때마다 명세를 만들고, 웹 코드를 다시 생성하고, 생성물이 맞는지 확인하는 단계가 붙습니다. 서버와 웹이 모두 TypeScript이고 고치는 사람도 한 명이라 이 단계를 줄이고 싶었습니다.
+
+tRPC에는 이 단계가 없습니다. 서버 라우터의 타입이 클라이언트로 그대로 넘어오기 때문입니다. 걸린 건 외부 공개였습니다. tRPC는 자체 RPC 프로토콜로 통신해서 조회가 `GET /post.list?input=<JSON>` 같은 모양이 됩니다. 지금은 tRPC도 공식 `@trpc/openapi` 패키지로 OpenAPI 문서를 만들 수 있습니다. 하지만 글을 쓰는 시점에 이 패키지는 alpha이고, 만들어지는 명세도 이 RPC 형식을 그대로 옮긴 것이며, SSE 구독은 명세에서 빠집니다.[^trpc-openapi] 외부 개발자에게 이 형식을 그대로 열기는 망설여졌습니다.
+
+oRPC는 계약을 먼저 쓰고 서버와 웹이 그 계약을 나눠 갖는 방식을 지원합니다. 여기서 계약은 요청과 응답의 모양, HTTP 경로, 오류를 정해 둔 공유 코드입니다. 계약에 HTTP 메서드와 경로를 적으면 같은 계약으로 REST 경로를 열고 OpenAPI 문서까지 만들 수 있습니다.[^orpc-contract] **웹이 쓰는 API와 나중에 외부에 열 API를 계약 하나로 관리할 수 있다는 점이 결정적이었습니다.**
+
+![계약 하나에서 나오는 것들](./contract-one-source.webp)
+
+계약 하나에서 웹의 호출 타입, 서버 구현, API 문서가 함께 나오고 외부 API도 같은 자리에 붙일 예정입니다. 실제 계약은 이렇게 생겼습니다.
+
+```ts title="계정 접근 정보를 읽는 계약" {4,7}
+export const getAccountAccessContextContract = sessionQueryContract
+  .meta(
+    openapi({
+      method: "GET",
+      operationId: "getAccountAccessContext",
+      outputStructure: "compact",
+      path: "/account/access-context",
+      summary: "계정 접근 컨텍스트 조회",
+    }),
+  )
+  .input(getAccountAccessContextInputSchema)
+  .output(accountAccessContextSchema);
+```
+
+<p class="code-caption">access.contract.ts 일부, OpenAPI 옵션 몇 개는 뺐다</p>
+
+입력과 출력은 Zod 스키마입니다. 맨 앞의 `sessionQueryContract`에는 이 API가 로그인 세션을 요구한다는 보안 정보가 붙어 있고, 이 정보는 서버가 인증할 때와 OpenAPI 문서의 `security` 항목을 만들 때 함께 쓰입니다. 서버는 NestJS 컨트롤러에서 이 계약을 구현합니다.
+
+```ts title="NestJS에서 계약 구현하기" {1,3-4}
+@Implement(apiContract.access.getAccountAccessContext)
+get() {
+  return implement(apiContract.access.getAccountAccessContext)
+    .use(sessionAuthentication)
+    .handler(async ({ context }) => {
+      const { principal } = context;
+      const detail = await this.#getAccountAccessContext.execute({
+        actorUserId: principal.userId,
+        sessionId: principal.sessionId,
+      });
+      return toAccountAccessContextResponse(detail);
+    });
+}
+```
+
+<p class="code-caption">account-access-context.controller.ts 일부</p>
+
+데코레이터와 `implement()`에 서로 다른 계약을 넣거나 응답 모양이 계약과 다르면 컴파일되지 않습니다. 웹은 `orpc.access.getAccountAccessContext.queryOptions()`처럼 같은 계약에서 타입이 붙은 호출을 바로 씁니다.
+
+웹은 oRPC 전용 프로토콜(`RPCLink`) 대신 `OpenAPILink`로 API를 부릅니다. 그래서 지금도 브라우저가 보내는 요청은 `GET /api/v1/account/access-context` 같은 평범한 REST 요청입니다. 외부 API를 열 때 서버를 하나 더 만들 필요가 없습니다.
+
+API 문서도 같은 계약에서 만듭니다. NestJS에서 흔히 쓰는 `@nestjs/swagger`는 들이지 않았고 oRPC의 `OpenAPIGenerator`로 만든 문서를 운영자만 볼 수 있게 열어 둡니다. 테스트는 공개 명세의 operation마다 해시를 기준선으로 고정해서 계약을 고치다 바깥에 보이는 모양이 바뀌면 바로 실패합니다. 외부에 여는 API는 공개한 뒤에는 함부로 바꿀 수 없으니 미리 만들어 둔 장치입니다.
+
+SSE도 같은 계약 안에 있습니다. 알림과 게시 상태 변경을 실시간으로 받는 스트림은 출력 자리에 이벤트 스키마를 넣습니다.
+
+```ts title="SSE 이벤트도 계약에서 검증" {3}
+watchNotifications: sessionQueryContract
+  .meta(openapi({ method: "GET", path: "/notifications/events" }))
+  .output(asyncIteratorObject(notificationStreamEventSchema)),
+```
+
+<p class="code-caption">notification.contract.ts를 줄인 코드</p>
+
+이벤트 하나하나가 이 스키마로 검증되고 웹은 이벤트 종류에 따라 타입이 좁혀진 값을 받습니다.[^orpc-stream] tRPC도 타입이 연결되는 SSE 구독을 지원하니 이 부분만으로 차이가 크다고 보지는 않습니다. 모여에서는 일반 조회와 실시간 스트림이 같은 계약 체계에 있다는 점이 편했습니다. 웹에서 이 스트림을 어떻게 받아 쓰는지는 [프론트엔드 글](/post/moyeo-frontend-architecture)에 적었습니다.
+
+대가도 있습니다. 모여는 oRPC 2.0 beta(`2.0.0-beta.52`)를 쓰고 있어서 버전이 바뀔 때마다 계약 문법과 생성되는 문서가 조금씩 달라집니다. 실제로 `beta.51`로 올렸을 때 빈 `requestBody`를 내지 않게 바뀌어 공개 명세가 달라졌고, 앞의 기준선 테스트가 이를 잡아 의도한 변경으로 기록했습니다. 그래서 oRPC 패키지 8개가 모두 같은 버전인지도 테스트로 확인합니다.
+
+외부 API는 아직 열지 않았습니다. 지금 계약의 인증 수단은 세션 쿠키 하나뿐이라, 외부에 열려면 API 키 발급과 폐기, 호출 한도, 문서로 공개할 범위를 먼저 정해야 합니다. 요금제 한도에는 `maximumPublicApiRequestsPerBillingPeriod` 자리만 만들어 두고 모든 요금제에서 0으로 막아 두었습니다. 열 때는 같은 경로에 API 키 인증을 계약으로 붙이고 이 한도로 호출 수를 셀 계획입니다.
+
+계약에 붙은 보안 정보는 서버가 실제로 인증할 때 어떻게 쓰일까요?
+
+---
+
+## 인증은 DB 세션 하나로
+
+모여는 로그인 상태를 JWT 대신 DB에 저장한 세션으로 관리합니다. 브라우저에는 의미 없는 무작위 토큰을 `HttpOnly` 쿠키로 주고 서버는 토큰의 해시만 DB에 둡니다. JWT와 비교한 이유, 쿠키 속성, 기기 5대 제한 같은 세부는 [보안 글](/post/did-i-secure-my-service)에 정리했으니 여기서는 서버 구조만 다룹니다.
+
+인증을 어디서 판정할지부터 정했습니다. Web Worker는 쿠키를 그대로 API에 전달할 뿐 세션을 판정하지 않습니다. 판정은 NestJS의 oRPC 미들웨어 한 곳에서 하고, 앞 절의 계약에 붙은 보안 정보를 읽어 인증 수준을 고릅니다.
+
+```ts title="계약이 정한 수준으로 인증하기" {4-8}
+export const sessionAuthentication = procedureBuilder.middleware(
+  async ({ context, next, procedure }) => {
+    const principal = await match(getApiSecurityMeta(procedure)?.authentication)
+      .with("session", () => context.sessions.authenticate(context))
+      .with("fresh_session", () => context.sessions.authenticateFresh(context))
+      .with("public", "worker_signature", undefined, () =>
+        Promise.reject(new Error("세션 procedure에 세션 계약이 아닌 security meta가 붙었습니다.")),
+      )
+      .exhaustive();
+
+    return next({ context: { principal } satisfies SessionProcedureContext });
+  },
+);
+```
+
+<p class="code-caption">session-authentication.middleware.ts 일부</p>
+
+계약이 `session`이면 일반 세션을, `fresh_session`이면 15분 안에 다시 본인 확인을 마친 세션을 요구합니다. 세션 계약이 아닌 곳에 이 미들웨어가 붙으면 핸들러를 열지 않고 실패합니다. 예전에는 핸들러마다 인증 함수를 직접 불렀는데 하나를 빠뜨려도 어떤 테스트도 실패하지 않았습니다. 지금은 아키텍처 테스트가 모든 API 구현의 첫 미들웨어가 계약이 정한 인증 미들웨어인지 확인합니다. **인증 수준을 계약에 적고 한 곳에서 읽게 바꾸자 빠뜨릴 자리가 없어졌습니다.**
+
+운영자도 같은 로그인을 씁니다. 계정에 운영자 역할이 있으면 운영 화면이 열리고, 운영 조치는 모두 `fresh_session`을 요구합니다.
+
+상태를 바꾸는 요청은 CSRF를 막기 위해 세 가지를 모두 확인합니다. 모여 웹만 보내는 `X-Moyeo-Client` 헤더가 있어야 하고, [`Origin`](https://developer.mozilla.org/ko/docs/Web/HTTP/Headers/Origin)이 허용 목록에 있어야 하며, [`Sec-Fetch-Site`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site)가 `cross-site`가 아니어야 합니다.
+
+### 서버가 늘어나도 그대로 쓰도록
+
+DB 세션을 고른 이유 중 하나는 서버를 늘릴 때를 생각해서였습니다. 세션, 소셜 로그인 중간 상태, 로그인 시도 횟수 제한이 모두 PostgreSQL에 있어서 어느 API가 요청을 받아도 결과가 같습니다. 실제로 배포하는 동안에는 API가 두 대 떠 있고 HAProxy는 같은 사용자를 같은 서버로 묶는 sticky session 없이 번갈아 보냅니다. 나중에 ALB로 바꿔도 sticky session은 필요 없습니다.
+
+프로세스 메모리에 있는 것은 따로 다룹니다. API 서버 전체의 요청 한도는 메모리에서 세기 때문에 설정값을 API 개수로 나눠 각자 자기 몫만 셉니다. 세션과 요금제 권한은 일부러 캐시하지 않습니다. 운영자가 권한을 회수하거나 결제가 실패했을 때 캐시 만료 시간만큼 늦게 반영되면 안 되기 때문입니다. 대신 마지막 사용 시각은 15분에 한 번만 갱신해서 요청마다 UPDATE가 생기지 않게 했습니다.
+
+Redis 같은 공유 저장소는 API가 늘 두 대 이상이고 서버 사이에서 요청 한도와 SNS 플랫폼 호출 한도를 정확히 나눠야 할 때 다시 검토합니다.
+
+로그인한 사용자가 예약 버튼을 누르면 그때부터는 작업 큐가 일을 이어받습니다.
+
+---
+
+## 작업 큐와 신호는 PostgreSQL 안에
+
+모여는 Redis 없이 PostgreSQL 하나로 작업 큐를 운영합니다. 작업을 PostgreSQL 테이블에 저장하는 [pg-boss](https://github.com/timgit/pg-boss)를 쓰고, 업무 데이터를 저장하는 트랜잭션 안에서 작업도 같이 넣습니다. 이 방식과 아이두에서 Redis를 걷어 낸 과정은 [아이두 글](/post/aido-server-architecture)에 자세히 적었는데, 이 방식을 먼저 쓴 쪽은 모여였습니다.
+
+큐를 DB 밖에 두지 않은 이유는 두 가지입니다. 업무 행과 작업을 한 트랜잭션으로 커밋할 수 있고, 지금 부하가 그만큼 크지 않습니다. 사용자 300명 기준으로 추정한 작업량은 초당 평균 0.35개입니다. SQS나 Redis로 옮기면 업무 DB와 한 트랜잭션에 쓸 수 없으니, 작업을 업무 DB에 먼저 적어 두는 아웃박스 테이블과 그것을 큐로 옮길 프로세스가 새로 필요합니다. 아이두와 달리 모여는 큐마다 규칙을 하나 더 붙입니다.
+
+### 큐마다 잃었을 때의 대가를 적는다
+
+모여의 큐는 결제, 발행, 수집, 메일처럼 작업 종류마다 나눠서 109개입니다. 큐를 만들 때는 이름과 재시도 횟수뿐 아니라 이 작업을 잃으면 무엇이 깨지는지, 잃었을 때 어떻게 되살리는지를 함께 선언합니다.
+
+```ts title="예약 발행 큐 선언" {4-5,9}
+[PUBLISHING_QUEUE_NAMES.deliveryDispatch]: defineQueue({
+  attempts: DELIVERY_RETRY,
+  deadLetterRedrive: { reasonCode: "owner_action", status: "locked" },
+  groupConcurrency: DELIVERY_WORKSPACE_CONCURRENCY,
+  durability: "must_not_miss",
+  keyPolicy: "none",
+  lease: { heartbeatSeconds: 60, timeoutSeconds: 7_200 },
+  name: PUBLISHING_QUEUE_NAMES.deliveryDispatch,
+  recovery: { queueName: PUBLISHING_QUEUE_NAMES.recoverMissingDeliveryJobs, type: "sweep" },
+}),
+```
+
+<p class="code-caption">publishing.queues.ts 일부</p>
+
+`durability`는 세 단계입니다. 결제, 삭제, 예약 발행처럼 잃으면 사용자와의 약속을 어기는 `must_not_miss`가 20개, 늦더라도 다음 동기화가 메워 주는 `at_least_once`가 25개, 다음 실행이 대신하는 `best_effort`가 64개입니다. `must_not_miss` 큐는 `recovery`를 반드시 적어야 합니다. 예약 발행은 매분 도는 점검 작업이 업무 기록과 큐를 비교해 빠진 작업만 다시 넣습니다. `groupConcurrency`는 워크스페이스마다 동시에 두 개까지만 처리하라는 설정입니다. 워크스페이스는 팀이나 브랜드 단위로 SNS 계정을 묶는 공간입니다. 한 워크스페이스의 예약이 한꺼번에 몰려도 다른 워크스페이스의 발행이 밀리지 않게 하려는 것입니다.
+
+### 재시도 횟수를 쓰지 않는 대기
+
+작업이 실패하면 재시도합니다. 그런데 SNS 플랫폼의 호출 한도에 걸렸거나 같은 데이터를 다른 작업이 잠그고 있을 때까지 실패로 처리하면, 잘못한 게 없는데도 재시도 횟수만 줄다가 결국 실패로 끝납니다. 그래서 작업 결과에 `defer`를 따로 두었습니다.
+
+```ts title="재시도 예산을 쓰지 않는 defer" {2-4}
+export const jobOutcome = {
+  /** 오류가 아니라 아직 때가 아니다. 재시도 예산을 쓰지 않고 `until`에 다시 실행한다. */
+  defer: <TCode extends string>(code: TCode, until: Date, fields?: LogEventFields) =>
+    withFields({ code, status: "defer", until } as const, fields),
+
+  retry: <TCode extends string>(code: TCode, reason: string, fields?: LogEventFields) =>
+    withFields({ code, reason, status: "retry" } as const, fields),
+} as const;
+```
+
+<p class="code-caption">job-outcome.types.ts 일부</p>
+
+`defer`를 돌려주면 지금 작업은 완료로 닫고 정한 시각에 같은 작업을 새로 넣습니다. 재시도 횟수는 줄지 않습니다. 실행할 자리가 없어 기다리는 경우도 마찬가지입니다. worker는 실행 슬롯을 `scheduler`, `database`, `provider_io`, `media_heavy` 네 묶음(lane)으로 나눠 서로의 슬롯을 빼앗지 않게 했는데, 슬롯이 차서 오래 기다린 작업도 실패 대신 `defer`로 돌아갑니다. 이 묶음을 나누게 된 이야기는 [커넥션 풀 글](/post/moyeo-connection-pool-exhaustion)에 있습니다.
+
+### pg_notify는 신호만 보낸다
+
+PostgreSQL의 `pg_notify`는 세 곳에서 씁니다. 새 작업이 들어오면 worker를 깨우고, 게시 상태가 바뀌면 DB trigger가 신호를 보내 웹의 실시간 화면을 갱신하고, 서버 메모리에 둔 읽기 캐시를 지울 때 다른 프로세스에도 알립니다.
+
+신호는 놓칠 수 있다고 가정했습니다. 신호를 받으면 DB 행을 다시 읽어 판단하고, 신호가 오지 않아도 따라잡을 길을 따로 둡니다. 예약 시각이 정해진 작업은 들어올 때 알림이 오지 않으니 발행 큐는 5초마다 직접 확인하고, 웹은 연결이 끊기면 주기 조회로 따라잡습니다.
+
+### 큐를 바꿔야 할 때
+
+작업 처리량이나 DB 부하가 한계에 닿으면 SQS나 Redis 기반 큐로 옮겨야 합니다. 그때 업무 코드를 다시 쓰지 않도록 pg-boss는 `QueueBackend`라는 인터페이스 뒤에만 두었고 pg-boss를 import할 수 있는 폴더도 하나로 묶었습니다. 옮길 때는 아웃박스 테이블과 전달 프로세스를 앞에 두고, 새 구현이 커밋 뒤에만 작업이 보이는지, 같은 키는 한 번만 들어가는지, 실패한 작업이 dead letter로 가는지 같은 공통 계약 테스트를 통과해야 붙입니다.
+
+이 큐에 들어가는 작업 가운데 실수가 사용자 피드에 그대로 드러나는 것이 예약 발행입니다.
+
+---
+
+## 예약 발행이 두 번 나가지 않게
+
+서버가 Instagram에 게시 요청을 보냈는데 응답이 오기 전에 시간이 초과되면 어떻게 될까요? 게시가 됐는지 알 수 없습니다. 실패로 보고 다시 보내면 같은 글이 두 번 올라갈 수 있고, 성공으로 보면 올라가지 않은 글을 올라갔다고 알리게 됩니다. 모여는 이럴 때 다시 보내지 않는 쪽을 골랐습니다.
+
+그래서 예약 발행에는 성공과 실패 말고도 상태가 몇 개 더 있습니다.
+
+![예약 발행의 상태 흐름](./delivery-states.webp)
+
+`pending`에서 시작해 `dispatching`으로 외부 호출을 시작하고, YouTube 영상처럼 플랫폼이 처리하는 동안은 `provider_processing`에 머뭅니다. 일시적인 오류면 `retry_wait`에서 기다렸다 다시 보내고, 결과를 알 수 없으면 `unconfirmed`로 바꿉니다. 캘린더에서는 이 상태가 예약됨, 게시됨, 확인 필요, 실패로 보입니다.
+
+![모여 캘린더. 채널별 예약 게시물과 상태를 본다](./moyeo-calendar.webp)
+
+화면 위쪽 범례처럼 확인 필요와 실패는 예약됨과 다른 표시로 구분해서 사용자가 바로 찾을 수 있게 했습니다.
+
+### 같은 발행이 두 번 시작되지 않게
+
+중복은 여러 층에서 막습니다. 첫 층은 작업에 실린 버전 번호입니다. 예약을 만들면 발행 기록과 작업이 한 트랜잭션에 들어가고, 작업에는 그 순간 발행 기록의 `version`이 함께 실립니다. 사용자가 예약 시각을 바꾸면 기록의 `version`이 올라가고 새 작업이 들어갑니다. 옛 작업은 지우지 않습니다.
+
+```ts title="버전이 다른 작업은 외부 호출 전에 끝낸다" {3-5}
+const delivery = found.delivery;
+const deliveryProps = delivery.toProps();
+if (deliveryProps.version !== input.deliveryRevision) {
+  return { status: "stale_job" };
+}
+
+if (isDispatchTerminal(deliveryProps.status)) {
+  return { status: "dispatch_not_allowed" };
+}
+```
+
+<p class="code-caption">process-delivery-dispatch.use-case.ts 일부</p>
+
+옛 작업이 깨어나도 `version`이 맞지 않으니 플랫폼을 부르기 전에 끝납니다. 이미 worker가 꺼내 간 작업은 큐에서 지워도 멈추지 않기 때문에 지우기보다 이 확인이 확실합니다. 그다음에는 행을 잠그고 `version`을 다시 확인한 뒤 조건부 UPDATE로 상태를 `dispatching`으로 바꿉니다. 외부 호출 직전에는 이번 시도를 번호와 함께 먼저 기록하고 같은 번호는 unique 제약으로 한 번만 들어가게 했습니다. 두 worker가 같은 발행을 동시에 잡아도 하나만 호출까지 갑니다.
+
+### 결과를 모를 때
+
+플랫폼 호출은 여러 단계로 나뉩니다. Instagram은 Meta API의 미디어 컨테이너를 만들고, 처리가 끝났는지 확인하고, 마지막에 게시합니다. 이 가운데 게시물이 실제로 생길 수 있는 단계는 마지막 하나뿐입니다.
+
+```ts title="게시물을 만들 수 있는 단계" {3-5}
+/** 게시물을 만들 수 있는 write만 담는다. 나머지 단계는 끊겨도 게시되지 않는 중간 산출물만 남아 다시 보내도 된다. */
+export const DELIVERY_PUBLICATION_WRITE_OPERATIONS = [
+  "publication_publish",
+  "resumable_upload_chunk",
+  "record_write",
+] as const satisfies readonly DeliveryAttemptOperation[];
+```
+
+<p class="code-caption">delivery-publication-write.policy.ts</p>
+
+차례대로 Meta의 게시, YouTube의 업로드, Bluesky의 글 쓰기입니다. 이 단계에서 시간이 초과되거나 worker가 중간에 멈추면 결과를 모르는 상태로 봅니다. 그 앞 단계에서 끊기면 게시물이 생기지 않았으니 다시 보내도 됩니다.
+
+결과를 모르면 `unconfirmed`로 바꾸고, 그 상태에서 플랫폼에 결과만 묻는 대사(reconciliation) 작업을 돌립니다. 1분부터 6시간까지 간격을 벌려 12번 조회합니다. 플랫폼마다 확인할 수 있는 정도가 다릅니다. Bluesky는 글을 쓰기 전에 글 ID(rkey)와 작성 시각을 미리 정해 두기 때문에 그 ID로 조회해서 본문과 시각까지 같으면 게시된 것으로 확정합니다. Meta는 컨테이너 상태만 확인할 수 있어서 실패나 만료가 아니면 확신하지 못합니다.
+
+게시가 확인되면 `published`, 게시되지 않은 게 확인되면 `failed`로 바꾸고, 끝까지 모르면 `unconfirmed`로 남깁니다. 캘린더의 확인 필요가 이 상태입니다. **결과를 모르는 발행은 자동으로 다시 보내지 않고 사람이 확인하도록 남겨 둡니다.** 장애가 지나간 뒤 운영자가 실패한 발행을 한꺼번에 다시 보낼 때도 확인 필요는 대상에서 뺍니다.
+
+### 언제 실패로 볼까
+
+실패는 원인에 따라 네 부류로 나눕니다.
+
+| 부류 | 예 | 처리 |
+| --- | --- | --- |
+| 일시적 | 게시 전 단계의 시간 초과, 일시적인 서비스 불가 | 간격을 늘려 가며 자동 재시도 |
+| 한도 초과 | 호출 한도, 할당량 초과 | 정한 시각까지 미뤘다가 재시도 |
+| 사람 필요 | 재인증 필요, 권한 거절, 예약 시각 놓침 | 실패로 알리고 사용자가 고친 뒤 다시 시도 |
+| 영구 | 콘텐츠·미디어 거절, 채널 연결 해제 | 실패로 끝냄 |
+
+예약 시각을 놓친 경우를 따로 둔 이유가 있습니다. 서버가 오래 멈췄다 돌아오면 밀린 예약이 한꺼번에 나갈 수 있습니다. 늦은 행사 글이 다음 날 올라가면 곤란하니, 예정 시각보다 2시간 넘게 늦어진 예약은 플랫폼을 부르지 않고 실패로 알립니다. 사용자는 바로 게시할지 다시 예약할지 고르면 됩니다. 이 판정은 호출 한도 확인보다 앞에 둡니다. 한도 때문에 대기로 넘어가면 놓친 예약인지 다시 판정할 수 없기 때문입니다.
+
+플랫폼 토큰이 만료돼 거절되면 일시적 실패로 보고 재시도를 기다리는 사이 토큰 갱신 작업이 새 토큰을 받아 옵니다. 만료 전인데 인증이 거절되면 사용자가 채널을 다시 연결해야 하는 상황이라 사람 필요로 닫고 알립니다. 실패와 게시 완료 알림은 상태를 바꾸는 같은 트랜잭션에서 등록합니다. 다만 사용자가 직접 채널 연결을 끊어서 멈춘 발행은 사용자가 한 일이라 실패 알림을 보내지 않습니다.
+
+상태와 재시도 규칙은 플랫폼과 상관없이 같습니다. 그렇다면 Instagram과 Bluesky처럼 호출 방식이 다른 부분은 어디에 둘까요?
+
+---
+
+## 바꾸기 쉬운 구조, 포트와 어댑터
+
+모여 서버에서 가장 공들인 구조를 하나 꼽으라면 바깥 서비스와 닿는 자리를 포트로 감싼 것입니다. 메일, 푸시, SNS, 결제, 큐는 지금 고른 서비스가 1년 뒤에도 맞을지 장담할 수 없습니다. 업무 코드는 메일을 보낸다는 포트만 부르고, SES로 보낼지 다른 서비스로 보낼지는 어댑터가 정합니다.
+
+메일 포트는 이렇게 생겼습니다.
+
+```ts title="메일 포트, send 하나와 결과 네 가지" {4,8}
+export type SendEmailResult =
+  | { readonly status: "accepted"; readonly provider: string; readonly providerMessageId: string }
+  | { readonly status: "retryable_failure"; readonly errorCode: EmailDeliveryFailureCode }
+  | { readonly status: "unconfirmed"; readonly errorCode: EmailDeliveryFailureCode }
+  | { readonly status: "permanent_failure"; readonly errorCode: EmailDeliveryFailureCode };
+
+export interface EmailSenderGateway {
+  send(command: SendEmailInput): Promise<SendEmailResult>;
+}
+```
+
+<p class="code-caption">email-sender.gateway.ts를 줄인 코드</p>
+
+포트에는 `send()` 하나뿐이고 결과는 네 가지로 돌아옵니다. 여기에도 `unconfirmed`가 있습니다. 메일 서비스에 요청은 했는데 응답이 이상해서 보냈는지 모르는 경우를 포트의 말로 정해 두었습니다. 예약 발행에서 본 것처럼 결과를 모르는 경우를 어댑터마다 제각각 처리하지 않게 하려는 것입니다.
+
+지금은 AWS SES 어댑터와 개발할 때 로그만 남기는 어댑터가 있고 환경 변수 하나로 고릅니다.
+
+```ts title="환경 변수로 메일 어댑터 고르기" ins={6}
+function createEmailSenderGateway(environment: EmailSenderEnvironment): ManagedEmailSenderGateway {
+  return match(environment.EMAIL_PROVIDER)
+    .returnType<ManagedEmailSenderGateway>()
+    .with("log", () => new LogEmailSenderGatewayImpl({ logger: new NestSafeEmailDeliveryLogger() }))
+    .with("aws_ses", () => createAwsSesEmailSenderGateway(environment))
+    .with("resend", () => createResendEmailSenderGateway(environment))
+    .exhaustive();
+}
+```
+
+<p class="code-caption">notification-worker.providers.ts 일부, resend 줄은 예시</p>
+
+Resend로 옮기고 싶다면 `send()`를 구현한 어댑터 하나와 이 한 줄을 더하면 됩니다. `EMAIL_PROVIDER`에 새 값을 추가하고 이 줄을 빠뜨리면 `exhaustive()` 때문에 컴파일이 실패합니다. 메일을 보내는 업무 코드와 발송 기록, 재시도 규칙은 그대로입니다. 지금 SES를 쓰는 이유는 [운영 글](/post/moyeo-product-operations)에 따로 적었습니다.
+
+운영자에게 가는 알림도 같은 모양입니다. 지금은 Discord와 운영자 메일 두 채널을 표 하나에 들고 있어서 Slack을 쓰고 싶으면 어댑터를 만들어 표에 한 칸을 더합니다. SNS 발행은 플랫폼 이름을 키로 한 표입니다.
+
+```ts title="플랫폼별 발행 어댑터 표" {6}
+this.#publisherByProvider = {
+  instagram: dependencies.metaPublisher,
+  threads: dependencies.metaPublisher,
+  youtube: dependencies.youtubePublisher,
+  bluesky: dependencies.blueskyPublisher,
+} satisfies Record<PublishingProvider, PublicationProviderPublisher>;
+```
+
+<p class="code-caption">publication-publisher-registry.port.impl.ts 일부</p>
+
+`satisfies Record<PublishingProvider, …>` 덕분에 지원 플랫폼에 TikTok을 추가하고 이 표를 채우지 않으면 컴파일되지 않습니다. TikTok을 붙일 때 만들 파일 목록도 문서에 적어 두었는데, 발행 쪽은 TikTok 어댑터 폴더 하나와 표 두 곳, 명령 타입 하나를 더하면 됩니다.
+
+![지금 쓰는 어댑터와 갈아 끼울 후보](./ports-adapters.webp)
+
+결제, 캐시, 작업 큐도 같은 모양이라 다른 PG사, Valkey, SQS로 바꿀 자리가 정해져 있습니다. 서버는 14개 기능 영역을 모두 같은 네 층(presentation, application, domain, infrastructure)으로 나누고, 다른 영역의 내부를 import하면 lint와 아키텍처 테스트가 막습니다. 혼자 만드는 코드라 리뷰어가 없어서 이런 규칙은 도구로 강제합니다.
+
+대가도 있습니다. 바깥 서비스 하나를 붙일 때마다 포트, 어댑터, 선택 코드, 개발·테스트용 구현까지 파일이 여러 개 생깁니다. 그래도 SES나 Toss를 바꾸는 날 업무 코드를 건드리지 않아도 되는 쪽을 택했습니다.
+
+포트 뒤에 둔 것 가운데 결제는 돈이 오가서 장치를 더 겹겹이 두었습니다.
+
+---
+
+## 결제와 쿠폰, 그리고 매출 지표
+
+모여의 결제는 Toss Payments 정기 결제입니다. 사용자가 카드를 등록하면 빌링 키를 받아 두고 매달 서버가 청구합니다.
+
+![요금제와 결제 화면. 지금 요금제와 다음 결제, 등록한 카드를 본다](./moyeo-billing.webp)
+
+사용자는 이 화면에서 요금제를 바꾸고 카드를 등록하지만 실제 청구는 서버가 결제일에 따로 합니다. 돈이 걸린 요청에서 두 번 청구는 되돌리기 어렵습니다. 그래서 Toss로 보내는 모든 POST에 멱등 키를 싣습니다. 청구는 `pay_`, 환불은 `rfd_`, 카드 등록은 `iss_` 뒤에 시도 ID를 붙인 값이라 같은 시도를 다시 보내도 Toss가 한 번으로 처리합니다. DB에도 같은 장치를 둡니다.
+
+```ts title="청구서 하나에 진행 중인 결제는 하나만" {3}
+uniqueIndex("billing_payment_attempt_active_invoice_unique")
+  .on(table.workspaceId, table.billingInvoiceId)
+  .where(sql`${table.status} in ('pending', 'processing', 'unconfirmed')`),
+```
+
+<p class="code-caption">billing-payment-attempt.table.ts 일부</p>
+
+진행 중이거나 결과를 모르는 결제가 있으면 같은 청구서로 새 결제를 만들 수 없습니다. 여기서도 `unconfirmed`가 나옵니다. 청구 요청을 보낸 뒤 결과를 저장하기 전에 프로세스가 죽으면 다시 청구하지 않고 Toss에 결제 결과를 조회해서 닫습니다. 자동 조회를 여섯 번 해도 결론이 나지 않으면 운영자가 Toss에 다시 확인하거나 결제가 됐는지 안 됐는지를 직접 확정하고, 그 사유가 감사 기록에 남습니다.
+
+### 웹훅은 믿지 않고 확인한다
+
+Toss는 결제 상태가 바뀌면 웹훅을 보내는데, 모여가 받는 결제 상태 웹훅에는 보낸 쪽을 증명하는 서명이 없습니다. 본문만으로는 누가 보냈는지 알 수 없습니다.
+
+![Toss 웹훅을 받아 원장에 반영하는 길](./billing-webhook.webp)
+
+그래서 웹훅 주소 자체에 비밀 토큰을 넣었습니다. 모르는 토큰이면 본문을 읽기 전에 [`404`](https://developer.mozilla.org/ko/docs/Web/HTTP/Status/404)로 닫아 경로가 있는지도 알려 주지 않습니다. 토큰이 맞아도 본문 내용으로 결제 상태를 바꾸지는 않습니다. 받은 알림은 수신함 테이블에 넣고 같은 알림이 다시 오면 같은 키로 접어 한 건으로 만듭니다. 그다음 worker가 Toss API로 그 결제를 직접 조회해서 확인한 결과로만 원장을 바꿉니다. **웹훅은 무엇을 확인할지 알려 주는 신호로만 씁니다.**
+
+갱신 결제가 실패하면 7일의 유예를 주고 그 안에 1일, 3일, 6일째에 다시 청구합니다. 그래도 실패하면 유료 기능을 제한하고 결제 주기가 끝나면 무료로 내립니다. 카드가 정지된 경우처럼 다시 청구해도 소용없는 실패는 재청구 없이 카드 교체를 기다리고, 카드를 바꾸면 그 자리에서 밀린 금액 청구를 시작합니다.
+
+### 쿠폰은 결제와 따로
+
+쿠폰은 금액을 깎지 않고 일정 기간 이용 권한을 엽니다. 추가 채널이나 Pro·Team 기능을 일정 기간 열어 주고 결제 계약은 건드리지 않습니다. 같은 쿠폰을 두 번 쓰지 못하게 하는 장치는 세 겹입니다. 워크스페이스와 쿠폰 조합에 unique 제약을 걸고, 사용 횟수가 최대 수량을 넘지 못하게 check 제약을 두고, 적용할 때는 워크스페이스 권한, 요금제 권한, 쿠폰 행 순서로 잠근 뒤 `version` 조건으로 갱신합니다. unique 제약에 걸리면 이미 사용한 쿠폰이라는 결과로 바꿔 돌려줍니다.
+
+무료 체험은 계정당 한 번입니다. 체험 기록 테이블의 기본 키를 사용자 ID로 잡아 두어서 동시에 두 번 요청해도 하나만 남습니다. 요금제와 쿠폰, 운영자 역할을 합쳐 이 워크스페이스가 지금 무엇을 할 수 있는지 판정하는 곳도 한 곳뿐이고 다른 기능에서 요금제를 직접 비교하는 코드는 lint가 막습니다.
+
+### 매출 지표도 같은 기록에서
+
+KPI는 별도 이벤트 저장소 없이 이 결제, 가입, 게시 기록에서 계산합니다. PostgreSQL에 지표용 view를 30개쯤 만들어 두고 운영 화면이 열릴 때마다 계산하며 집계 테이블이나 캐시는 두지 않았습니다. 지금 데이터 크기에서는 이걸로 충분합니다. 느려지면 인덱스를 먼저 보고 그다음 materialized view와 야간 갱신으로 넘어갈 생각입니다.
+
+지표를 계산할 때도 소개 페이지 방문을 거를 때와 같은 원칙을 씁니다. 유료 전환은 운영 환경에서 0원보다 큰 금액을 실제로 결제한 경우만 셉니다.
+
+```ts title="실제로 돈을 낸 결제만 전환으로" {4-7}
+.from(billingInvoiceTable)
+.where(
+  and(
+    eq(billingInvoiceTable.status, sql`'paid'`),
+    eq(billingInvoiceTable.paymentEnvironment, sql`'live'`),
+    isNotNull(billingInvoiceTable.paidAt),
+    gt(billingInvoiceTable.totalAmountInMinorUnits, sql`0`),
+  ),
+)
+```
+
+<p class="code-caption">paid-conversion.view.ts 일부</p>
+
+테스트 결제와 쿠폰으로 생긴 0원 청구가 빠지고, 분모에서는 운영자와 테스터가 소유한 워크스페이스를 뺍니다. 제가 테스트하느라 만든 기록이 섞이면 전환율이 실제와 달라지기 때문입니다. 지표를 어떻게 정의했는지는 [운영 글](/post/moyeo-product-operations)에 정리했습니다. Discord에는 매일 오전 9시에 전날의 방문자, 가입, 활성 사용자, 유료 전환, MRR을 담은 메시지가 하나 옵니다.
+
+숫자를 매일 보는 것과 별개로 문제가 생기면 먼저 알아야 합니다.
+
+---
+
+## 장애를 알아채는 방법
+
+CloudWatch 경보는 21개입니다. 기준은 사람이 조치해야 할 때 한 번 울리는 것입니다. 오르내리는 지표는 긴 구간으로 평가해서 경보가 울렸다 꺼지기를 반복하지 않게 했고, 모든 경보는 AWS SNS 토픽 하나를 거쳐 메일로 옵니다.
+
+| 묶음 | 경보 |
+| --- | --- |
+| 서버와 DB (8) | EC2 상태 확인, 메모리, 디스크, RDS CPU·여유 메모리·저장 공간·연결 수, DB 연결 포화 |
+| API (2) | 오류 로그, Meta 웹훅 거부 |
+| worker (6) | 오류 로그, 재시작, 상태 요약 누락, 큐 지연, 미룬 작업, 놓치면 안 되는 작업의 dead letter |
+| 바깥 서비스와 미디어 (5) | SNS 플랫폼 호출 실패, 미디어 보관 기한 초과, SES 반송률·불만율, SES 피드백 dead letter |
+
+Sentry Uptime은 60초마다 `/health/ready`를 확인합니다. HAProxy가 보는 `/api/v1/health`와 달리 이 경로는 Web Worker부터 API, DB까지 거치기 때문에 요청 경로 어디서 끊겨도 잡힙니다. worker나 큐가 밀리는 문제는 큐 지연 경보가 맡습니다. Discord에는 장애 알림을 보내지 않고 가입이나 첫 결제 같은 사업 소식만 보냅니다.
+
+### 경보가 잡아 준 교착
+
+11월 22일과 23일에 DB 연결 포화 경보가 울렸고 그사이 `503` 응답이 54건 나갔습니다. 원인은 교착이었습니다. 작성 창이 채널마다 게시 한도를 동시에 묻도록 바뀌었는데, 이 조회가 읽기 트랜잭션으로 연결 하나를 쥔 채 권한 확인을 위해 같은 풀에서 연결을 하나 더 꺼냈습니다. API의 연결 풀 크기가 4라서 이런 요청이 몇 개만 겹쳐도 서로를 기다리다 5초 뒤 시간 초과로 끝났습니다.
+
+풀을 늘리면 당장은 사라집니다. 하지만 같은 교착이 더 큰 숫자에서 다시 날 뿐이라 요청 하나가 연결 하나만 쓰도록 고쳤습니다. 권한 확인과 읽기를 같은 트랜잭션에서 하고, 트랜잭션 안에서 연결을 또 꺼내면 로컬과 테스트에서는 예외로, 운영에서는 Sentry 경고로 드러나게 했습니다. 커넥션 풀이 처음 고갈됐을 때 얻은 교훈을 한 번 더 확인한 셈입니다.
+
+이번 교착은 서버 한 대 안에서 고칠 수 있었습니다. 그렇다면 서버는 언제 늘려야 할까요?
+
+---
+
+## 다음으로 미뤄 둔 확장
+
+지금 구조는 서버를 늘리지 않는 쪽에 맞춰져 있습니다. 대신 늘려야 할 때 무엇부터 켤지는 순서를 정해 두었습니다.
+
+![서버를 늘릴 때의 구성, 숫자는 켜는 순서](./scale-out.webp)
+
+| 단계 | 구성 | 월 비용(추정) | 이 단계로 넘어가는 신호 |
+| --- | --- | ---: | --- |
+| 지금 | EC2 `t4g.medium`, RDS `db.t4g.small`, worker 1개 | 약 $82 | — |
+| 1 | worker 전용 EC2를 더함 | 약 $119 | worker CPU 70% 초과, DB 연결 포화 경보 |
+| 2 | RDS `db.t4g.medium` Multi-AZ | 약 $233 | 1단계 뒤에도 포화 경보가 이어짐 |
+| 3 | API 2대와 ALB, 수집 주기 재설계 | $290 이상 | RDS CPU 40% 초과, 연결 채널 1,200개 이상 |
+
+비용은 AWS 정가로 추정한 값이고, 지금 사용량으로 환산한 실제 비용은 앞에서 말한 84달러 정도입니다. 채널은 사용자가 연결한 SNS 계정입니다. 연결 채널이 1,200개를 넘으면 서버 사양보다 성과와 댓글을 가져오는 수집 주기와 배치 설계를 먼저 바꿔야 합니다. 수집 예약은 cron 하나가 맡고 있어서 worker를 늘려도 한 번에 처리하는 양은 늘지 않기 때문입니다.
+
+앞에서 본 것처럼 세션은 DB에 있으니 ALB 뒤에서도 그대로 쓰고 메모리에서 세는 요청 한도는 API 수로 나눕니다. PgBouncer나 RDS Proxy는 API를 두 대 이상으로 늘리거나 필요한 연결 수가 RDS 한도에 가까워질 때 다시 봅니다. 지금까지의 병목은 프로세스 안의 풀이었고, pg-boss가 쓰는 LISTEN과 advisory lock은 트랜잭션 단위로 연결을 나눠 쓰는 방식과 잘 맞지 않습니다. 한국 요청이 해외 데이터센터를 거치는 문제는 Cloudflare Enterprise나 서울에 별도 진입점을 두면 줄일 수 있지만 둘 다 비용이 크게 늘어서 지금은 서버 간 호출 시간을 재며 지켜보고 있습니다.
+
+이 구조의 가장 큰 약점은 가용성입니다. 2단계 전까지는 DB에 Multi-AZ가 없고 3단계 전까지는 API 서버가 한 대라서 EC2나 RDS에 문제가 생기면 그동안 서비스가 멈춥니다. **지금은 가용성보다 매달 나가는 고정비를 아끼는 쪽을 택했습니다.** 사용자가 늘어 서비스가 멈추는 대가가 고정비보다 커지면 그때 위 순서대로 바꿀 생각입니다.
+
+---
+
+## 마치며
+
+서비스를 만든다고 하면 Redis와 로드 밸런서, 메시지 큐부터 떠올리는 경우가 많습니다. 모여를 만들며 기술마다 면접 질문을 던져 보니 지금 규모에서는 대부분 없어도 되는 부품이었습니다. 대신 그 부품이 필요해지는 날을 위해 자리를 만들어 두었습니다. 세션을 DB에 둔 덕분에 로드 밸런서를 붙여도 로그인은 그대로이고, 큐를 인터페이스 뒤에 둔 덕분에 SQS로 옮기는 길이 정해져 있습니다.
+
+지금 고른 답이 정답이라고 생각하지는 않습니다. 서버 한 대라는 한계는 분명하고 사용자가 늘면 바꿀 곳도 많아질 겁니다. 그래도 혼자 만드는 서비스에서 무엇을 언제 바꿀지 미리 적어 둔 것은 꽤 든든했습니다. 서버 한 대로 서비스를 시작하려는 분께 조금이나마 참고가 되면 좋겠습니다.
+
+---
+
+혹시 모여가 궁금하신 분이 있다면 한 번 써 보셔도 좋겠습니다. Instagram, Threads, YouTube, Bluesky에 올릴 글을 한곳에서 쓰고 예약할 수 있고, 댓글에 자동으로 DM을 보내거나 프로필 링크에 걸 소개 페이지도 만들 수 있습니다.
+
+[모여 공식 웹사이트](https://moyeo.io) | [시작하기 안내](https://moyeo.io/guides/getting-started)
+
+[^trpc-openapi]: [tRPC OpenAPI 문서](https://trpc.io/docs/openapi)를 2026년 11월 23일에 확인했습니다. 패키지는 alpha이고 조회는 `GET /procedure.path`, 변경은 `POST /procedure.path`로 문서화되며 subscription은 생성 명세에서 빠집니다.
+[^orpc-contract]: [oRPC Contract First](https://orpc.dev/docs/contract-first)와 [OpenAPI Handler](https://orpc.dev/docs/openapi/handler) 문서를 참고했습니다.
+[^orpc-stream]: [oRPC AsyncIteratorObject](https://orpc.dev/docs/async-iterator-object) 문서를 참고했습니다. 모여는 `2.0.0-beta.52` 기준이고, 1.x의 `eventIterator`는 2.0에서 `asyncIteratorObject`로 바뀌었습니다.
+[^orpc-compare]: oRPC 문서에도 [비교표](https://orpc.dev/docs/comparison)가 있지만 oRPC 쪽에서 만든 표라서, 위 표는 각 공식 문서를 따로 읽고 정리했습니다. tRPC의 SSE 구독은 [tRPC subscriptions](https://trpc.io/docs/server/subscriptions) 문서에서 볼 수 있습니다.
