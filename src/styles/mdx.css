@@ -282,6 +282,7 @@
 
 .mdx td:first-child {
   word-break: keep-all;
+  overflow-wrap: normal;
 }
 
 .mdx .post-image {
