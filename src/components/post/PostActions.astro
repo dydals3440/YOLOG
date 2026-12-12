@@ -1,5 +1,5 @@
 ---
-import { ArrowUp, Check, Link2, MessageCircle } from "@lucide/astro";
+import { ArrowUp, Check, LinkHorizontal, MessageCircle } from "@lucide/astro";
 
 const ACTION_CLASS =
   "group flex size-8 items-center justify-center rounded-md text-third transition-colors hover:bg-selection hover:text-heading";
@@ -8,7 +8,11 @@ const ACTION_CLASS =
 <ul class="flex items-center gap-1">
   <li>
     <button type="button" class={ACTION_CLASS} data-copy-button>
-      <Link2 class="size-[18px] group-data-copied:hidden" stroke-width={1.75} aria-hidden="true" />
+      <LinkHorizontal
+        class="size-[18px] group-data-copied:hidden"
+        stroke-width={1.75}
+        aria-hidden="true"
+      />
       <Check
         class="hidden size-[18px] group-data-copied:block"
         stroke-width={1.75}

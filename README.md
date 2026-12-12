@@ -20,8 +20,20 @@ bun run dev
 | `bun run lighthouse` | `dist`로 Lighthouse CI 실행(CLS·접근성·SEO는 실패, LCP·성능은 경고) |
 | `bun run validate` | `check` → `test` → `build` → `test:site` |
 
-Node 26과 Bun 1.4.5를 써요(`package.json`의 `engines`·`packageManager`). `bunfig.toml`의
-`minimumReleaseAge`로 배포된 지 3일이 지나지 않은 패키지는 설치하지 않아요.
+로컬에서는 `.tool-versions`에 지정한 Node 26.15.0과 Bun 1.4.5를 써요.
+일반 업데이트는 `bunfig.toml`의 `minimumReleaseAge`로 출시 후 3일이 지난 버전부터 선택해요.
+Knip과 Lighthouse CI도 `bun.lock`에 고정해요.
+
+## 의존성 보안
+
+- CI와 Vercel은 `scripts/install-ci.sh`로 공식 Bun 배포 파일의 SHA-256과 실행 버전을 확인한 뒤
+  `bun ci --ignore-scripts`를 실행해요. npm·npx를 통해 Bun을 설치하지 않아요.
+- Bun을 올릴 때는 `package.json`의 `packageManager`, `.tool-versions`, 설치 스크립트의 Linux x64·aarch64
+  체크섬을 함께 갱신해요. 체크섬은 [Bun 공식 릴리스](https://github.com/oven-sh/bun/releases)에서 확인해요.
+- `package.json`의 `overrides`로 SVGO와 css-select의 `css-what`을 8.1.0으로 고정해요.
+  Lighthouse CI는 `chrome-launcher` 1.2.3을 사용해 이전 버전이 가져오던 `glob` 7을 제외해요.
+  상위 패키지가 수정 버전을 지원하면 해당 고정을 제거하고 `bun audit --audit-level=low`,
+  `bun run validate`, `bun run lighthouse`로 확인해요.
 
 ## 구조
 
@@ -88,18 +100,19 @@ Vercel Git 연동으로 `main`은 운영, PR은 미리보기로 배포해요. �
 
 | 시점 | GitHub Actions | Vercel |
 | --- | --- | --- |
-| PR | `ci.yml`: `bun ci` → `bun audit` → `check` → `test` → `build` → `test:site` → Lighthouse(URL 3개 × 1회) | 미리보기 1번 |
+| PR | `bun ci --ignore-scripts` → `bun audit --audit-level=low` → `check` → `test` → `build` → `test:site` → Lighthouse(URL 3개 × 1회) | 미리보기 1번 |
 | 스택 PR | 아래층 변경이 모두 들어 있는 **맨 위 PR에서만** 검증 | 맨 위 브랜치만 미리보기 |
 | `main` 머지 | 없음(PR에서 검증한 트리가 그대로 머지돼요) | 운영 배포 1번 → 성공하면 IndexNow |
 | 문서만 변경(`*.md`, 이슈 템플릿, `dependabot.yml`) | CI 건너뜀 | 빌드 건너뜀 |
 | 워크플로만 변경(`.github/workflows`) | CI + zizmor | 빌드 건너뜀 |
 
-Vercel 쪽 판단은 `vercel.json`의 `ignoreCommand` 한 줄이 해요. 마지막 성공 배포 이후 사이트에 영향 없는 파일(`*.md`, `.github`)만 바뀌었으면
+Vercel은 `scripts/vercel-ignore.sh`로 빌드 여부를 판단해요. 마지막 성공 배포 이후 사이트에 영향 없는 파일(`*.md`, `.github`)만 바뀌었으면
 운영·미리보기 모두 건너뛰고, 그 밖의 운영 배포는 항상 빌드해요. 미리보기는 이 브랜치를 base로 하는 열린 PR이 있으면
 (스택 아래층) 건너뛰어요. GitHub API 호출이 실패하면 빌드해요.
 IndexNow 워크플로는 배포 상태 이벤트마다 실행 기록이 생기지만, 운영 배포 성공이 아니면 잡을 건너뛰어 Actions 시간을 쓰지 않아요.
 
-액션은 모두 커밋 SHA로 고정하고, Dependabot이 주 1회 배포된 지 7일 지난 버전으로 올려요(미리보기 배포 없음).
+액션은 모두 커밋 SHA로 고정해요. Dependabot은 매주 월요일에 출시 후 7일이 지난 일반 업데이트를 확인해요.
+Bun 패키지의 메이저 업데이트는 14일을 기다려요. 보안 업데이트는 이 대기 기간 없이 GitHub Actions와 Bun별로 일반 업데이트와 별도 PR에 묶어요.
 저장소 설정에서 "Require actions to be pinned to a full-length commit SHA"를 켜 두면 고정을 강제할 수 있어요.
 
 ## GA4
