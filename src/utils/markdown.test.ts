@@ -104,4 +104,29 @@ describe("toPortableMarkdown", () => {
     // Then
     expect(result).toBe(markdown);
   });
+
+  it("사이트 안의 링크는 밖에서도 열리도록 절대 주소로 바꾼다", () => {
+    // Given
+    const markdown =
+      "[이전 글](/post/http-cache)과 [외부 글](https://example.com/a), [목차](#제목)";
+
+    // When
+    const result = toPortableMarkdown(markdown);
+
+    // Then
+    expect(result).toBe(
+      "[이전 글](https://www.yolog.co.kr/post/http-cache)과 [외부 글](https://example.com/a), [목차](#제목)",
+    );
+  });
+
+  it("인라인 코드의 중괄호와 꺾쇠를 이스케이프하지 않는다", () => {
+    // Given
+    const markdown = "`{ a: 1 }`과 `<div>`를 써요.";
+
+    // When
+    const result = toPortableMarkdown(markdown);
+
+    // Then
+    expect(result).toBe(markdown);
+  });
 });

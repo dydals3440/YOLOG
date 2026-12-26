@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "astro/zod";
 
 export const CategorySchema = z.enum(["DEVELOPMENT", "REVIEW", "HTTP", "STORY", "DESIGN_PATTERN"]);
 
