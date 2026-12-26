@@ -1,6 +1,6 @@
 import type { APIRoute } from "astro";
 
-import { SITE } from "@/constants/site";
+import { toAbsoluteUrl } from "@/utils/routes";
 
 // 검색·AI 답변에 인용되도록 주요 AI 크롤러를 명시적으로 허용한다(2026-11 기준 user-agent).
 const AI_CRAWLERS = [
@@ -30,7 +30,7 @@ export const GET = (() => {
     "User-agent: *",
     "Allow: /",
     "",
-    `Sitemap: ${new URL("/sitemap-index.xml", SITE.url).href}`,
+    `Sitemap: ${toAbsoluteUrl("/sitemap-index.xml")}`,
   ].join("\n");
 
   return new Response(`${body}\n`, { headers: { "Content-Type": "text/plain; charset=utf-8" } });

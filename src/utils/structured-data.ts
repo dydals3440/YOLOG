@@ -13,17 +13,13 @@ import { CATEGORY_LABEL } from "@/domains/category.model";
 import type { Post } from "@/domains/post.model";
 
 import { toKstDateTime } from "./date";
-import { getCategoryPath, getPostPath } from "./routes";
+import { getCategoryPath, getPostPath, toAbsoluteUrl } from "./routes";
 
 const PERSON_ID = `${SITE.url}/#person`;
 
 /** script 태그 안의 JSON-LD가 HTML 종료 태그로 해석되지 않도록 직렬화한다. */
 export function serializeJsonLd(data: object): string {
   return JSON.stringify(data).replaceAll("<", "\\u003c");
-}
-
-function toAbsoluteUrl(path: string) {
-  return new URL(path, SITE.url).href;
 }
 
 function buildPerson(): Person {

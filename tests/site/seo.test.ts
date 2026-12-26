@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 
-import { z } from "zod";
+import { z } from "astro/zod";
 
 import {
   type BuiltPage,
@@ -24,7 +24,9 @@ const SitemapIndexSchema = z.object({
 });
 const SitemapSchema = z.object({ urlset: z.object({ url: oneOrMany(LocationSchema) }) });
 const RssSchema = z.object({
-  rss: z.object({ channel: z.object({ item: oneOrMany(z.object({ link: z.string() })) }) }),
+  rss: z.object({
+    channel: z.object({ item: oneOrMany(z.object({ link: z.string(), pubDate: z.string() })) }),
+  }),
 });
 
 const BlogPostingSchema = z.object({
@@ -78,6 +80,33 @@ describe("배포된 페이지의 SEO", () => {
         readMeta(html, "og:url"),
         `${file}: OG와 canonical 주소가 다릅니다`,
       ).toBe(readCanonical(html));
+    }
+  });
+
+  it("모든 페이지가 사이트맵과 RSS 위치를 알려 준다", () => {
+    for (const { file, html } of pages) {
+      // When
+      const sitemap = queryAll(html, 'link[rel="sitemap"]').at(0);
+      const rss = queryAll(html, 'link[type="application/rss+xml"]').at(0);
+
+      // Then
+      expect(sitemap?.attributes.get("href"), `${file}: 사이트맵 링크가 없습니다`).toBe(
+        "/sitemap-index.xml",
+      );
+      expect(rss?.attributes.get("href"), `${file}: RSS 링크가 절대 주소가 아닙니다`).toBe(
+        `${SITE_URL}/rss.xml`,
+      );
+    }
+  });
+
+  it("공유 이미지는 SNS가 읽을 수 있는 형식이고 크기를 알려 준다", () => {
+    for (const { file, html } of pages) {
+      expect(readMeta(html, "og:image"), `${file}: JPEG나 PNG가 아닙니다`).toMatch(
+        /\.(?:jpe?g|png)$/,
+      );
+      for (const key of ["og:image:width", "og:image:height"]) {
+        expect(Number(readMeta(html, key)), `${file}: ${key}가 없습니다`).toBeGreaterThan(0);
+      }
     }
   });
 
@@ -221,6 +250,22 @@ describe("배포된 페이지의 SEO", () => {
     expect<Set<string | undefined>>(new Set(links), "RSS와 발행 글 목록이 다릅니다").toEqual(
       new Set(canonicals),
     );
+  });
+
+  it("RSS 발행 시각은 글 페이지의 발행 시각과 같다", async () => {
+    // Given
+    const rss = RssSchema.parse(await readXmlArtifact("rss.xml"));
+    const pubDateByUrl = new Map(rss.rss.channel.item.map(({ link, pubDate }) => [link, pubDate]));
+
+    for (const { file, html } of articlePages) {
+      // When
+      const pubDate = pubDateByUrl.get(readCanonical(html) ?? "") ?? "";
+
+      // Then
+      expect(new Date(pubDate).valueOf(), `${file}: RSS 발행 시각이 다릅니다`).toBe(
+        new Date(readMeta(html, "article:published_time") ?? "").valueOf(),
+      );
+    }
   });
 
   it("글의 앞부분 이미지만 우선 로드한다", () => {
@@ -404,6 +449,9 @@ describe("GEO", () => {
       );
       expect(mirror, `${markdownPath}: 열 수 없는 상대 경로 이미지가 남아 있습니다`).not.toMatch(
         /!\[[^\]]*\]\(\.\.?\//,
+      );
+      expect(mirror, `${markdownPath}: 밖에서 열 수 없는 내부 링크가 남아 있습니다`).not.toMatch(
+        /\]\(\/(?!\/)/,
       );
     }
   });

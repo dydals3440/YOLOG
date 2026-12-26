@@ -14,7 +14,10 @@ const posts = defineCollection({
       description: z.string().trim().min(1).optional(),
       date: z.coerce.date(),
       updatedDate: z.coerce.date().optional(),
-      image: image().optional(),
+      // SNS는 SVG 미리보기를 지원하지 않는다.
+      image: image()
+        .refine(({ format }) => format !== "svg", "커버는 SVG 대신 webp·png·jpg로 넣어 주세요")
+        .optional(),
       tags: z.array(z.string()).default([]),
       category: CategorySchema,
     }),

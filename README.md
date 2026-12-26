@@ -30,8 +30,8 @@ Knip과 Lighthouse CI도 `bun.lock`에 고정해요.
   `bun ci --ignore-scripts`를 실행해요. npm·npx를 통해 Bun을 설치하지 않아요.
 - Bun을 올릴 때는 `package.json`의 `packageManager`, `.tool-versions`, 설치 스크립트의 Linux x64·aarch64
   체크섬을 함께 갱신해요. 체크섬은 [Bun 공식 릴리스](https://github.com/oven-sh/bun/releases)에서 확인해요.
-- `package.json`의 `overrides`로 SVGO와 css-select의 `css-what`을 8.1.0으로 고정해요.
-  Lighthouse CI는 `chrome-launcher` 1.2.3을 사용해 이전 버전이 가져오던 `glob` 7을 제외해요.
+- `package.json`의 `overrides`로 SVGO가 쓰는 `css-select`를 7.0.0, `css-what`을 8.1.0으로 고정해요.
+  이전 버전이 가져오던 `domutils` 3과 `css-what` 7의 취약점을 피하려는 고정이에요.
   상위 패키지가 수정 버전을 지원하면 해당 고정을 제거하고 `bun audit --audit-level=low`,
   `bun run validate`, `bun run lighthouse`로 확인해요.
 
@@ -84,6 +84,7 @@ draft: true
 - 내용을 실질적으로 고칠 때만 `updatedDate`를 바꿔요. 독자에게 수정일로 보여요.
 - category는 DEVELOPMENT / REVIEW / HTTP / STORY / DESIGN_PATTERN 중 하나예요.
 - 이미지는 빌드할 때 Astro가 크기를 읽고 `srcset`을 만들어요. 따로 압축하지 않아도 돼요.
+- 커버(`image`)는 webp·png·jpg로 넣어요. SNS가 SVG 미리보기를 지원하지 않아 SVG 커버는 빌드에서 막고, 공유 이미지는 JPEG로 만들어요.
 
 ## 배포와 무료 플랜
 
@@ -165,6 +166,7 @@ Astro, Vercel, canonical, OG, JSON-LD, 공유 링크, RSS, 사이트맵이 같�
 - 목록 페이지네이션 주소는 `/blogs/2`, `/blogs/http/2` 형식입니다. 이전 `/blogs/page/2` 형식은 `vercel.json`에서 301로 연결합니다.
 - LLM·AI 검색용으로 [`/llms.txt`](https://www.yolog.co.kr/llms.txt), [`/llms-full.txt`](https://www.yolog.co.kr/llms-full.txt),
   글마다 `/post/<slug>.md` 마크다운 미러를 만듭니다. `robots.txt`는 주요 AI 크롤러를 허용합니다.
+  미러 안의 사이트 내부 링크는 파일만 받아도 열 수 있게 절대 주소로 바꿉니다.
   마크다운 미러와 `llms-full.txt`는 HTML 글과 내용이 같아 `vercel.json`에서 `X-Robots-Tag: noindex`를 붙여 검색 색인에서 뺍니다.
 - 운영 배포가 끝나면 `.github/workflows/indexnow.yml`이 오늘 바뀐 글을 IndexNow(Bing·Naver 등)에 알립니다.
 
