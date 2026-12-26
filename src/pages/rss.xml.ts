@@ -5,7 +5,8 @@ import { getPosts } from "@/apis/posts";
 import { AUTHOR, SITE } from "@/constants/site";
 import { CATEGORY_LABEL } from "@/domains/category.model";
 import { PostPolicy } from "@/domains/post.model";
-import { getPostPath } from "@/utils/routes";
+import { toKstDateTime } from "@/utils/date";
+import { getPostPath, toAbsoluteUrl } from "@/utils/routes";
 
 export const GET = (async () => {
   const posts = await getPosts();
@@ -19,14 +20,14 @@ export const GET = (async () => {
     items: posts.map((post) => ({
       title: post.title,
       link: getPostPath(post.id),
-      pubDate: post.publishedAt,
+      pubDate: new Date(toKstDateTime(post.publishedAt)),
       description: PostPolicy.summary(post),
       categories: [CATEGORY_LABEL[post.category], ...post.tags],
       customData: `<dc:creator>${AUTHOR.name}</dc:creator>`,
     })),
     customData: [
       `<language>${SITE.locale}</language>`,
-      `<atom:link href="${new URL("/rss.xml", SITE.url).href}" rel="self" type="application/rss+xml"/>`,
+      `<atom:link href="${toAbsoluteUrl("/rss.xml")}" rel="self" type="application/rss+xml"/>`,
     ].join(""),
   });
 }) satisfies APIRoute;

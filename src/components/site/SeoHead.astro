@@ -4,6 +4,7 @@ import { Font } from "astro:assets";
 import type { Thing, WithContext } from "schema-dts";
 
 import { AUTHOR, SITE } from "@/constants/site";
+import { toAbsoluteUrl } from "@/utils/routes";
 import { buildWebSiteSchema, serializeJsonLd } from "@/utils/structured-data";
 
 import ThemeScript from "./ThemeScript.astro";
@@ -15,10 +16,16 @@ interface Article {
   tags: string[];
 }
 
+interface SeoImage {
+  src: string;
+  width: number;
+  height: number;
+}
+
 export interface Props {
   title?: string | undefined;
   description?: string | undefined;
-  image?: string | undefined;
+  image?: SeoImage | undefined;
   noindex?: boolean | undefined;
   article?: Article | undefined;
   prevUrl?: string | undefined;
@@ -40,16 +47,21 @@ const {
 } = Astro.props;
 
 const pageTitle = title ? `${title} | ${SITE.title}` : SITE.title;
-const canonicalUrl = new URL(Astro.url.pathname.replace(/\/$/, "") || "/", SITE.url).href;
-const imageUrl = new URL(image, SITE.url).href;
-const isDefaultImage = image === SITE.defaultOgImage;
+const canonicalUrl = toAbsoluteUrl(Astro.url.pathname.replace(/\/$/, "") || "/");
+const imageUrl = toAbsoluteUrl(image.src);
 const structuredData = [buildWebSiteSchema(), ...schemas];
 
 const links = [
   { rel: "icon", href: "/favicon.ico" },
-  { rel: "alternate", type: "application/rss+xml", title: `${SITE.name} RSS`, href: "/rss.xml" },
-  ...(prevUrl ? [{ rel: "prev", href: prevUrl }] : []),
-  ...(nextUrl ? [{ rel: "next", href: nextUrl }] : []),
+  { rel: "sitemap", href: "/sitemap-index.xml" },
+  {
+    rel: "alternate",
+    type: "application/rss+xml",
+    title: `${SITE.name} RSS`,
+    href: toAbsoluteUrl("/rss.xml"),
+  },
+  ...(prevUrl ? [{ rel: "prev", href: toAbsoluteUrl(prevUrl) }] : []),
+  ...(nextUrl ? [{ rel: "next", href: toAbsoluteUrl(nextUrl) }] : []),
   ...(alternateMarkdownUrl
     ? [
         { rel: "alternate", type: "text/markdown", href: alternateMarkdownUrl },
@@ -75,10 +87,7 @@ const links = [
       url: canonicalUrl,
     },
     optional: { siteName: SITE.name, locale: "ko_KR", description },
-    image: {
-      alt: pageTitle,
-      ...(isDefaultImage ? { width: 1200, height: 630 } : {}),
-    },
+    image: { alt: pageTitle, width: image.width, height: image.height },
     ...(article ? { article: { ...article, authors: [AUTHOR.name] } } : {}),
   }}
   twitter={{ card: "summary_large_image", title: pageTitle, description, image: imageUrl }}

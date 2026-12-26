@@ -1,7 +1,7 @@
 ---
 import { type Post, PostPolicy } from "@/domains/post.model";
 import { formatKoreanDate, toIsoDate } from "@/utils/date";
-import { getPostPath } from "@/utils/routes";
+import { getPostPath, toAbsoluteUrl } from "@/utils/routes";
 
 import SocialShare from "./SocialShare.astro";
 
@@ -10,7 +10,7 @@ interface Props {
 }
 
 const { post } = Astro.props;
-const canonicalUrl = new URL(getPostPath(post.id), Astro.site).href;
+const canonicalUrl = toAbsoluteUrl(getPostPath(post.id));
 ---
 
 <header class="pt-12 pb-8 max-sm:pt-8 max-sm:pb-6">

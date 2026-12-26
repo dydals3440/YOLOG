@@ -1,4 +1,9 @@
+import { SITE } from "@/constants/site";
 import { type Category, CategorySchema } from "@/domains/category.model";
+
+export function toAbsoluteUrl(path: string) {
+  return new URL(path, SITE.url).href;
+}
 
 export function getPostPath(postId: string) {
   return `/post/${postId}`;

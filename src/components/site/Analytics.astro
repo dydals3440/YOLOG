@@ -28,34 +28,34 @@ const hostname = new URL(SITE.url).hostname;
 const adsenseSrc = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE_CLIENT}`;
 ---
 
-{isProduction && hasGaId && <script
-  id="yolog-ga"
-  is:inline
-  define:vars={{ gaId, hostname, contentGroup }}
->
-  // 로컬 preview와 임의의 복제 도메인에서는 운영 통계를 수집하지 않는다.
-  if (location.hostname === hostname && !window.gtag) {
-    window.dataLayer ??= [];
-    // gtag.js는 배열이 아니라 Arguments 객체를 기대하므로 rest 인자로 바꾸지 않는다.
-    window.gtag = function () {
-      window.dataLayer.push(arguments);
-    };
-    const pageUrl = new URL(location.href);
-    pageUrl.hash = "";
-    // 유입 분석에 쓰는 값만 남기고 임의의 query 값은 수집하지 않는다.
-    for (const key of Array.from(pageUrl.searchParams.keys())) {
-      if (!/^(utm_(source|medium|campaign|id|term|content)|gclid|dclid|gbraid|wbraid)$/.test(key)) {
-        pageUrl.searchParams.delete(key);
+{isProduction && hasGaId && (
+  <script id="yolog-ga" is:inline define:vars={{ gaId, hostname, contentGroup }}>
+    // 로컬 preview와 임의의 복제 도메인에서는 운영 통계를 수집하지 않는다.
+    if (location.hostname === hostname && !window.gtag) {
+      window.dataLayer ??= [];
+      // gtag.js는 배열이 아니라 Arguments 객체를 기대하므로 rest 인자로 바꾸지 않는다.
+      window.gtag = function () {
+        window.dataLayer.push(arguments);
+      };
+      const pageUrl = new URL(location.href);
+      pageUrl.hash = "";
+      // 유입 분석에 쓰는 값만 남기고 임의의 query 값은 수집하지 않는다.
+      for (const key of Array.from(pageUrl.searchParams.keys())) {
+        if (
+          !/^(utm_(source|medium|campaign|id|term|content)|gclid|dclid|gbraid|wbraid)$/.test(key)
+        ) {
+          pageUrl.searchParams.delete(key);
+        }
       }
+      window.gtag("js", new Date());
+      window.gtag("config", gaId, { page_location: pageUrl.href, content_group: contentGroup });
+      const script = document.createElement("script");
+      script.async = true;
+      script.src = `https://www.googletagmanager.com/gtag/js?id=${gaId}`;
+      document.head.append(script);
     }
-    window.gtag("js", new Date());
-    window.gtag("config", gaId, { page_location: pageUrl.href, content_group: contentGroup });
-    const script = document.createElement("script");
-    script.async = true;
-    script.src = `https://www.googletagmanager.com/gtag/js?id=${gaId}`;
-    document.head.append(script);
-  }
-</script>}
+  </script>
+)}
 {isProduction && <script is:inline async src={adsenseSrc} crossorigin="anonymous" data-yolog-ads />}
 {isProduction && <VercelAnalytics />}
 {isProduction && <SpeedInsights sampleRate={SPEED_INSIGHTS_SAMPLE_RATE} />}

@@ -18,16 +18,14 @@ type Props = InferGetStaticPropsType<typeof getStaticPaths>;
 
 const { page } = Astro.props;
 const pageSuffix = page.currentPage > 1 ? ` (${page.currentPage}페이지)` : "";
-const toAbsoluteUrl = (path: string | undefined) =>
-  path ? new URL(path, Astro.site).href : undefined;
 ---
 
 <BaseLayout
   seo={{
     title: `블로그${pageSuffix}`,
     description: `개발자 매튜의 글 모음 — 개발/HTTP/디자인 패턴/회고/이야기 (총 ${page.total}개)`,
-    prevUrl: toAbsoluteUrl(page.url.prev),
-    nextUrl: toAbsoluteUrl(page.url.next),
+    prevUrl: page.url.prev,
+    nextUrl: page.url.next,
   }}
 >
   <div class="py-12 max-sm:py-8">

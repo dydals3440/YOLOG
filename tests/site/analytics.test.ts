@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 
-import { z } from "zod";
+import { z } from "astro/zod";
 
 import { type BuiltPage, loadPages, queryAll, readMeta, SITE_URL } from "./build-output";
 import { runGaBootstrap } from "./ga-bootstrap";

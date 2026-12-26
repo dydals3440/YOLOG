@@ -4,9 +4,7 @@ import { getPosts } from "@/apis/posts";
 import { SITE } from "@/constants/site";
 import { CATEGORIES, CATEGORY_LABEL } from "@/domains/category.model";
 import { filterByCategory, type Post, PostPolicy } from "@/domains/post.model";
-import { getPostMarkdownPath } from "@/utils/routes";
-
-const toAbsoluteUrl = (path: string) => new URL(path, SITE.url).href;
+import { getPostMarkdownPath, toAbsoluteUrl } from "@/utils/routes";
 
 const toLink = (post: Post) =>
   `- [${post.title}](${toAbsoluteUrl(getPostMarkdownPath(post.id))}): ${PostPolicy.summary(post)}`;

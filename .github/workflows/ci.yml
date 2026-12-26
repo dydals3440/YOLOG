@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
-      pull-requests: read
+      pull-requests: read # 위층 PR이 있는지 조회한다.
     outputs:
       has-upstack: ${{ steps.upstack.outputs.has-upstack }}
     steps:
