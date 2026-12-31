@@ -41,7 +41,7 @@ export async function getPosts({
   orderBy = orderByPublishedAt,
   limit,
 }: GetPostsParams = {}): Promise<Post[]> {
-  const entries = await getCollection(COLLECTION, ({ data }) => !data.draft);
+  const entries = await getCollection(COLLECTION, ({ data }) => !data.draft || import.meta.env.DEV);
   const posts = entries.map(toPost).filter((post) => filters.every((filter) => filter(post)));
 
   return sortByCriteria(posts, [orderBy, orderByPublishedAt], ["desc", "desc"]).slice(0, limit);

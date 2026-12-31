@@ -79,7 +79,7 @@ draft: true
 ---
 ```
 
-- `draft: true`인 글은 모든 페이지·RSS·사이트맵·llms.txt에서 빠져요. `index.draft.mdx` 같은 파일은 아예 읽지 않아요.
+- `draft: true`인 글은 `bun run dev`에서 미리 볼 수 있어요. 빌드할 때는 모든 페이지·RSS·사이트맵·llms.txt에서 빠져요. `index.draft.mdx` 같은 파일은 아예 읽지 않아요.
 - `description`이 없으면 `PostPolicy.summary`가 본문 문단으로 160자 요약을 만들어요.
 - 내용을 실질적으로 고칠 때만 `updatedDate`를 바꿔요. 독자에게 수정일로 보여요.
 - category는 DEVELOPMENT / REVIEW / HTTP / STORY / DESIGN_PATTERN 중 하나예요.
